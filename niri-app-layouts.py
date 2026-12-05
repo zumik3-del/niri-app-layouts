@@ -502,8 +502,9 @@ class FocusSession:
 
 
 USAGE = (
-    "usage: niri-app-layouts [set-layout <name|index>]\n"
-    "Without arguments, run the focus-watching daemon."
+    "usage: niri-app-layouts [set-layout <name|index> | apply]\n"
+    "Without arguments, run the focus-watching daemon.\n"
+    "apply re-applies the rules for the currently focused window."
 )
 
 
@@ -522,6 +523,17 @@ def set_layout_once(value: LayoutValue) -> int:
         return 1
     if result.index is None:
         LOG.error("layout %r is not in %r", value, result.names)
+        return 1
+    return 0
+
+
+def apply_once() -> int:
+    try:
+        niri = Niri()
+        config = ConfigWatcher(CONFIG_PATH).reload()
+        apply_for_window(niri, config, niri.focused_window())
+    except Exception as exc:
+        LOG.error("%s", exc)
         return 1
     return 0
 
@@ -610,6 +622,8 @@ def main() -> int:
         return 0
     if args[0] == "set-layout" and len(args) == 2:
         return set_layout_once(parse_layout_arg(args[1]))
+    if args[0] == "apply" and len(args) == 1:
+        return apply_once()
     print(USAGE, file=sys.stderr)
     return 2
 
