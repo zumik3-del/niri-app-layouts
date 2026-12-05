@@ -409,14 +409,36 @@ def apply_for_window(niri: Niri, config: Config, window: dict[str, Any] | None) 
     )
 
 
-def main() -> int:
-    level_name = os.environ.get("NIRI_APP_LAYOUTS_LOG", "INFO").strip().upper()
-    logging.basicConfig(
-        level=getattr(logging, level_name, logging.INFO),
-        format="%(asctime)s %(levelname)s %(message)s",
-        stream=sys.stderr,
-    )
+USAGE = (
+    "usage: niri-app-layouts [set-layout <name|index>]\n"
+    "Without arguments, run the focus-watching daemon."
+)
 
+
+def parse_layout_arg(value: str) -> str | int:
+    try:
+        index = int(value)
+    except ValueError:
+        return value
+    return index if index >= 0 else value
+
+
+def set_layout_once(value: str | int) -> int:
+    try:
+        niri = Niri()
+        layouts = niri.layouts()
+        index = resolve_layout(value, layouts)
+        if index is None:
+            LOG.error("layout %r is not in %r", value, layouts.get("names") or [])
+            return 1
+        niri.switch_layout(index)
+        return 0
+    except Exception as exc:
+        LOG.error("%s", exc)
+        return 1
+
+
+def run_daemon() -> int:
     watcher = ConfigWatcher(CONFIG_PATH)
 
     def handle_signal(signum: int, frame: Any) -> None:
@@ -492,6 +514,26 @@ def main() -> int:
         time.sleep(retry_delay)
         if failures:
             retry_delay = min(retry_delay * 2, 30.0)
+
+
+def main() -> int:
+    level_name = os.environ.get("NIRI_APP_LAYOUTS_LOG", "INFO").strip().upper()
+    logging.basicConfig(
+        level=getattr(logging, level_name, logging.INFO),
+        format="%(asctime)s %(levelname)s %(message)s",
+        stream=sys.stderr,
+    )
+
+    args = sys.argv[1:]
+    if not args:
+        return run_daemon()
+    if args[0] in ("-h", "--help"):
+        print(USAGE)
+        return 0
+    if args[0] == "set-layout" and len(args) == 2:
+        return set_layout_once(parse_layout_arg(args[1]))
+    print(USAGE, file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

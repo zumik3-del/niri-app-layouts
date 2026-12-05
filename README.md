@@ -56,6 +56,8 @@ niri msg --json windows
 ```sh
 systemctl --user status niri-app-layouts
 journalctl --user -u niri-app-layouts -f
+
+niri-app-layouts set-layout "English (US)"  # switch once
 ```
 
 ## Uninstall
