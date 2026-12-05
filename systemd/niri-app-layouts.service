@@ -1,0 +1,15 @@
+[Unit]
+Description=Per-application keyboard layout for niri
+Documentation=file:%h/.config/niri/app-layouts.toml
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/niri-app-layouts
+Restart=always
+RestartSec=1
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=graphical-session.target

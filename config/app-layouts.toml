@@ -1,0 +1,28 @@
+# Per-application keyboard layout for niri.
+#
+# Applied when focus moves to a window. Layout names are the ones from:
+#   niri msg keyboard-layouts
+# Values can also be zero-based indices (0, 1, ...).
+#
+# niri itself has no per-window layout option; this file is read by
+# ~/.local/bin/niri-app-layouts (see niri-app-layouts.service).
+
+# What to do for windows without a rule: "keep" or a layout name.
+default = "keep"
+
+[apps]
+# Terminal: English.
+kitty = "English (US)"
+
+# Telegram: Russian.
+"org.telegram.desktop" = "Russian"
+
+# Examples for other apps:
+# firefox = "Russian"
+# "com.gabm.satty" = "English (US)"
+
+# Optional title rules. They are checked before [apps], and the first
+# matching rule wins. app_id and title are regular expressions.
+# [[rules]]
+# title = "^Telegram"
+# layout = "Russian"
