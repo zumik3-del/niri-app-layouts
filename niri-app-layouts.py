@@ -41,6 +41,7 @@ class Config:
     apps: dict[str, LayoutValue] = field(default_factory=dict)
     rules: list[Rule] = field(default_factory=list)
     default: LayoutValue | None = None
+    lock_layout: LayoutValue | None = None
     _apps_casefold: dict[str, LayoutValue] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -153,11 +154,19 @@ def _parse_default(raw: Any) -> LayoutValue | None:
     return raw
 
 
+def _parse_lock_layout(raw: Any) -> LayoutValue | None:
+    if raw is None:
+        return None
+    if not _is_layout_value(raw):
+        raise ValueError("lock_layout: expected a layout name or index")
+    return raw
+
+
 def load_config(path: Path) -> Config:
     with path.open("rb") as handle:
         data = tomllib.load(handle)
 
-    unknown = sorted(set(data) - {"default", "apps", "rules"})
+    unknown = sorted(set(data) - {"default", "lock_layout", "apps", "rules"})
     if unknown:
         raise ValueError(f"unknown top-level key(s): {', '.join(unknown)}")
 
@@ -165,6 +174,7 @@ def load_config(path: Path) -> Config:
         apps=_parse_apps(data.get("apps")),
         rules=_parse_rules(data.get("rules")),
         default=_parse_default(data.get("default")),
+        lock_layout=_parse_lock_layout(data.get("lock_layout")),
     )
 
 
@@ -204,11 +214,12 @@ class ConfigWatcher:
         self.config = config
         self.mtime = mtime
         LOG.info(
-            "loaded %s: %d app rule(s), %d title rule(s), default=%r",
+            "loaded %s: %d app rule(s), %d title rule(s), default=%r, lock_layout=%r",
             self.path,
             len(config.apps),
             len(config.rules),
             config.default,
+            config.lock_layout,
         )
         return config
 
@@ -502,9 +513,11 @@ class FocusSession:
 
 
 USAGE = (
-    "usage: niri-app-layouts [set-layout <name|index> | apply]\n"
+    "usage: niri-app-layouts [set-layout <name|index> | apply | lock | unlock]\n"
     "Without arguments, run the focus-watching daemon.\n"
-    "apply re-applies the rules for the currently focused window."
+    "apply re-applies the rules for the currently focused window.\n"
+    "lock remembers the current layout and switches to lock_layout.\n"
+    "unlock restores the remembered layout."
 )
 
 
@@ -530,6 +543,107 @@ def set_layout_once(value: LayoutValue) -> int:
 def apply_once() -> int:
     try:
         niri = Niri()
+        config = ConfigWatcher(CONFIG_PATH).reload()
+        apply_for_window(niri, config, niri.focused_window())
+    except Exception as exc:
+        LOG.error("%s", exc)
+        return 1
+    return 0
+
+
+def _state_path() -> Path:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        return Path(runtime) / "niri-app-layouts.lock-layout"
+    return Path("/tmp") / f"niri-app-layouts-{os.getuid()}.lock-layout"
+
+
+def _saved_layout() -> str | None:
+    path = _state_path()
+    try:
+        name = path.read_text().strip()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        LOG.warning("cannot read saved layout %s: %s", path, exc)
+        return None
+    return name or None
+
+
+def _save_layout(name: str) -> None:
+    path = _state_path()
+    if path.exists():
+        return
+    try:
+        path.write_text(f"{name}\n")
+    except OSError as exc:
+        LOG.warning("cannot save current layout to %s: %s", path, exc)
+
+
+def _clear_saved_layout() -> None:
+    path = _state_path()
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        LOG.warning("cannot remove saved layout %s: %s", path, exc)
+
+
+def _remember_current_layout(niri: Niri) -> None:
+    if _state_path().exists():
+        return
+    layouts = niri.layouts()
+    names = layouts.get("names")
+    current = layouts.get("current_idx")
+    if (
+        not isinstance(names, list)
+        or not isinstance(current, int)
+        or not 0 <= current < len(names)
+    ):
+        LOG.warning(
+            "cannot determine the current layout; unlock will re-apply window rules"
+        )
+        return
+    _save_layout(names[current])
+
+
+def lock_once() -> int:
+    try:
+        niri = Niri()
+        config = ConfigWatcher(CONFIG_PATH).reload()
+        if config.lock_layout is None:
+            LOG.warning("lock_layout is not configured; keeping the current layout")
+            return 1
+
+        _remember_current_layout(niri)
+        result = switch_to_layout(niri, config.lock_layout)
+        if result.index is None:
+            _clear_saved_layout()
+            LOG.error("lock_layout %r is not in %r", config.lock_layout, result.names)
+            return 1
+    except Exception as exc:
+        LOG.error("%s", exc)
+        return 1
+    return 0
+
+
+def unlock_once() -> int:
+    try:
+        niri = Niri()
+        saved = _saved_layout()
+        if saved is not None:
+            result = switch_to_layout(niri, saved)
+            if result.index is not None:
+                _clear_saved_layout()
+                return 0
+            LOG.warning(
+                "saved layout %r is not in %r; applying window rules",
+                saved,
+                result.names,
+            )
+            _clear_saved_layout()
+
         config = ConfigWatcher(CONFIG_PATH).reload()
         apply_for_window(niri, config, niri.focused_window())
     except Exception as exc:
@@ -624,6 +738,10 @@ def main() -> int:
         return set_layout_once(parse_layout_arg(args[1]))
     if args[0] == "apply" and len(args) == 1:
         return apply_once()
+    if args[0] == "lock" and len(args) == 1:
+        return lock_once()
+    if args[0] == "unlock" and len(args) == 1:
+        return unlock_once()
     print(USAGE, file=sys.stderr)
     return 2
 

@@ -28,6 +28,7 @@ missing, and starts `niri-app-layouts.service`.
 
 ```toml
 default = "keep"
+lock_layout = "English (US)"
 
 [apps]
 kitty = "English (US)"
@@ -35,6 +36,7 @@ kitty = "English (US)"
 ```
 
 - `default`: `"keep"` or a layout for unmatched windows.
+- `lock_layout`: layout while the session is locked, used by `lock`/`unlock`.
 - Layout names from `niri msg keyboard-layouts`, or a zero-based index.
 - Quote `app_id`s containing dots.
 - Optional title regex rules, checked before `[apps]`:
@@ -54,19 +56,18 @@ niri msg --json windows
 ## Lock screen
 
 The daemon only reacts to window focus events, and a lock screen is not a
-window. Switch the layout from the locker's session-lock hook instead, and
-restore the focused window's layout on unlock:
+window. Wire the locker's session-lock hook to the utility instead:
 
 ```toml
 # ~/.config/noctalia/config.toml
 [hooks]
-session_locked = '~/.local/bin/niri-app-layouts set-layout "English (US)"'
-session_unlocked = "~/.local/bin/niri-app-layouts apply"
+session_locked = "~/.local/bin/niri-app-layouts lock"
+session_unlocked = "~/.local/bin/niri-app-layouts unlock"
 ```
 
-`apply` re-applies the rules for the currently focused window. Focus does not
-change while the session is locked, so without it the daemon would keep the
-lock-screen layout after unlocking.
+`lock` remembers the current layout and switches to `lock_layout`; `unlock`
+restores the remembered layout. If no saved layout exists (for example after a
+restart while locked), `unlock` falls back to the focused window's rules.
 
 ## Manage
 
@@ -76,6 +77,8 @@ journalctl --user -u niri-app-layouts -f
 
 niri-app-layouts set-layout "English (US)"  # switch once
 niri-app-layouts apply                      # apply rules to the focused window once
+niri-app-layouts lock                       # remember layout, switch to lock_layout
+niri-app-layouts unlock                     # restore the remembered layout
 ```
 
 ## Uninstall

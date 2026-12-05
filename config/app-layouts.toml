@@ -10,6 +10,10 @@
 # What to do for windows without a rule: "keep" or a layout name.
 default = "keep"
 
+# Layout while the session is locked. `lock` remembers the previous layout and
+# `unlock` restores it; both are meant for the locker's session hooks.
+lock_layout = "English (US)"
+
 [apps]
 # Terminal: English.
 kitty = "English (US)"
