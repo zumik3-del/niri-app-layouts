@@ -268,6 +268,15 @@ class Niri:
             raise RuntimeError("keyboard-layouts returned an unexpected JSON value")
         return data
 
+    def window_by_id(self, window_id: Any) -> dict[str, Any] | None:
+        data = self.json("msg", "--json", "windows")
+        if not isinstance(data, list):
+            return None
+        for window in data:
+            if isinstance(window, dict) and window.get("id") == window_id:
+                return window
+        return None
+
     def focused_window(self) -> dict[str, Any] | None:
         result = self.run("msg", "--json", "focused-window")
         if result.returncode != 0:
@@ -462,6 +471,8 @@ def run_daemon() -> int:
             if stream.stdout is None:
                 raise RuntimeError("niri event stream has no stdout")
 
+            known_windows: set[Any] = set()
+
             for line in stream.stdout:
                 line = line.strip()
                 if not line:
@@ -477,6 +488,43 @@ def run_daemon() -> int:
                     LOG.warning("ignoring malformed event: %s", line[:200])
                     continue
 
+                snapshot = event.get("WindowsChanged")
+                if isinstance(snapshot, dict):
+                    windows = snapshot.get("windows")
+                    if isinstance(windows, list):
+                        known_windows = {
+                            item.get("id")
+                            for item in windows
+                            if isinstance(item, dict) and item.get("id") is not None
+                        }
+                    continue
+
+                closed = event.get("WindowClosed")
+                if isinstance(closed, dict):
+                    if closed.get("id") is not None:
+                        known_windows.discard(closed.get("id"))
+                    continue
+                if isinstance(closed, int):
+                    known_windows.discard(closed)
+                    continue
+
+                opened = event.get("WindowOpenedOrChanged")
+                if isinstance(opened, dict):
+                    window = opened.get("window")
+                    if not isinstance(window, dict):
+                        continue
+                    window_id = window.get("id")
+                    if window_id is None:
+                        continue
+                    is_new = window_id not in known_windows
+                    known_windows.add(window_id)
+                    # New windows open focused but niri does not always emit
+                    # WindowFocusChanged for them; title changes are not new.
+                    if is_new and window.get("is_focused") is True:
+                        config = watcher.reload()
+                        apply_for_window(niri, config, window)
+                    continue
+
                 focus = event.get("WindowFocusChanged")
                 if not isinstance(focus, dict):
                     continue
@@ -485,8 +533,13 @@ def run_daemon() -> int:
                     continue
 
                 config = watcher.reload()
-                window = niri.focused_window()
+                # Use the event's id instead of focused-window: right after a
+                # new window is mapped, focused-window can still be stale.
+                window = niri.window_by_id(focus.get("id"))
                 if window is None:
+                    LOG.debug("window %s from focus event not found", focus.get("id"))
+                    continue
+                if window.get("is_focused") is False:
                     continue
                 apply_for_window(niri, config, window)
 
