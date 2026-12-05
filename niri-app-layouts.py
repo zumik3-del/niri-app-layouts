@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Switch the niri keyboard layout based on the focused window's app_id.
-
-niri does not have a per-window layout option.  This daemon listens to niri's
-official IPC event stream and calls `niri msg action switch-layout` when focus
-moves to a window that matches a rule in
-$XDG_CONFIG_HOME/niri/app-layouts.toml (usually ~/.config/niri/app-layouts.toml).
-"""
+"""Switch the niri keyboard layout based on the focused window's app_id."""
 
 from __future__ import annotations
 
@@ -25,6 +19,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+LayoutValue = str | int
+Window = dict[str, Any]
+
 NIRI = shutil.which("niri") or "/usr/bin/niri"
 CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
 CONFIG_PATH = CONFIG_HOME / "niri" / "app-layouts.toml"
@@ -34,25 +31,24 @@ LOG = logging.getLogger("niri-app-layouts")
 
 @dataclass(frozen=True)
 class Rule:
-    layout: str | int
+    layout: LayoutValue
     app_id: re.Pattern[str] | None = None
     title: re.Pattern[str] | None = None
 
 
 @dataclass
 class Config:
-    apps: dict[str, str | int] = field(default_factory=dict)
+    apps: dict[str, LayoutValue] = field(default_factory=dict)
     rules: list[Rule] = field(default_factory=list)
-    default: str | int | None = None
-    _apps_casefold: dict[str, str | int] = field(init=False, repr=False)
+    default: LayoutValue | None = None
+    _apps_casefold: dict[str, LayoutValue] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._apps_casefold = {
             name.casefold(): value for name, value in self.apps.items()
         }
 
-    def target_for(self, app_id: str, title: str) -> str | int | None:
-        """Return the configured layout for a window, or None to keep it."""
+    def target_for(self, app_id: str, title: str) -> LayoutValue | None:
         for rule in self.rules:
             if rule.app_id is not None and not rule.app_id.search(app_id):
                 continue
@@ -63,9 +59,15 @@ class Config:
         value = self.apps.get(app_id)
         if value is None:
             value = self._apps_casefold.get(app_id.casefold())
-        if value is not None:
-            return value
-        return self.default
+        return value if value is not None else self.default
+
+
+@dataclass(frozen=True)
+class LayoutResult:
+    names: list[str]
+    index: int | None
+    previous: LayoutValue | None = None
+    changed: bool = False
 
 
 def _is_layout_value(value: Any) -> bool:
@@ -73,38 +75,27 @@ def _is_layout_value(value: Any) -> bool:
         return False
     if isinstance(value, int):
         return value >= 0
-    if isinstance(value, str):
-        return bool(value.strip())
-    return False
+    return isinstance(value, str) and bool(value.strip())
 
 
-def load_config(path: Path) -> Config:
-    with path.open("rb") as handle:
-        data = tomllib.load(handle)
-
-    unknown = sorted(set(data) - {"default", "apps", "rules"})
-    if unknown:
-        raise ValueError(f"unknown top-level key(s): {', '.join(unknown)}")
-
-    raw_apps = data.get("apps", {})
-    if raw_apps is None:
-        raw_apps = {}
-    if not isinstance(raw_apps, dict):
+def _parse_apps(raw: Any) -> dict[str, LayoutValue]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
         raise ValueError("apps: expected a table")
 
-    apps: dict[str, str | int] = {}
-    casefold_names: dict[str, str] = {}
-    for name, value in raw_apps.items():
+    apps: dict[str, LayoutValue] = {}
+    seen: dict[str, str] = {}
+    for name, value in raw.items():
         key = str(name)
         if not key.strip():
             raise ValueError("apps: empty app_id")
         if key != key.strip():
             raise ValueError(f"apps.{key!r}: leading or trailing whitespace")
         folded = key.casefold()
-        if folded in casefold_names:
+        if folded in seen:
             raise ValueError(
-                f"apps: {casefold_names[folded]!r} and {key!r} "
-                "differ only by letter case"
+                f"apps: {seen[folded]!r} and {key!r} differ only by letter case"
             )
         if isinstance(value, dict):
             raise ValueError(
@@ -116,16 +107,18 @@ def load_config(path: Path) -> Config:
                 f"apps.{key!r}: expected a layout name or index, got {value!r}"
             )
         apps[key] = value
-        casefold_names[folded] = key
+        seen[folded] = key
+    return apps
 
-    raw_rules = data.get("rules", [])
-    if raw_rules is None:
-        raw_rules = []
-    if not isinstance(raw_rules, list):
+
+def _parse_rules(raw: Any) -> list[Rule]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
         raise ValueError("rules: expected an array of tables")
 
     rules: list[Rule] = []
-    for index, item in enumerate(raw_rules):
+    for index, item in enumerate(raw):
         if not isinstance(item, dict):
             raise ValueError(f"rules[{index}]: expected a table")
         unknown = sorted(set(item) - {"layout", "app_id", "title"})
@@ -149,19 +142,33 @@ def load_config(path: Path) -> Config:
                 title=re.compile(title) if title else None,
             )
         )
+    return rules
 
-    default = data.get("default")
-    if isinstance(default, str) and default.strip().casefold() == "keep":
-        default = None
-    if default is not None and not _is_layout_value(default):
+
+def _parse_default(raw: Any) -> LayoutValue | None:
+    if isinstance(raw, str) and raw.strip().casefold() == "keep":
+        return None
+    if raw is not None and not _is_layout_value(raw):
         raise ValueError('default: expected a layout name, an index, or "keep"')
+    return raw
 
-    return Config(apps=apps, rules=rules, default=default)
+
+def load_config(path: Path) -> Config:
+    with path.open("rb") as handle:
+        data = tomllib.load(handle)
+
+    unknown = sorted(set(data) - {"default", "apps", "rules"})
+    if unknown:
+        raise ValueError(f"unknown top-level key(s): {', '.join(unknown)}")
+
+    return Config(
+        apps=_parse_apps(data.get("apps")),
+        rules=_parse_rules(data.get("rules")),
+        default=_parse_default(data.get("default")),
+    )
 
 
 class ConfigWatcher:
-    """Reload the TOML file when its mtime changes, keeping the old one on error."""
-
     def __init__(self, path: Path) -> None:
         self.path = path
         self.mtime: int | None = None
@@ -220,6 +227,10 @@ def _mtime(path: Path) -> float:
         return 0.0
 
 
+def _error_text(result: subprocess.CompletedProcess[str]) -> str:
+    return result.stderr.strip() or result.stdout.strip() or "unknown error"
+
+
 class Niri:
     def __init__(self) -> None:
         self.env = os.environ.copy()
@@ -253,8 +264,7 @@ class Niri:
     def json(self, *args: str) -> Any:
         result = self.run(*args)
         if result.returncode != 0:
-            message = result.stderr.strip() or result.stdout.strip() or "unknown error"
-            raise RuntimeError(f"{NIRI} {' '.join(args)}: {message}")
+            raise RuntimeError(f"{NIRI} {' '.join(args)}: {_error_text(result)}")
         try:
             return json.loads(result.stdout)
         except json.JSONDecodeError as exc:
@@ -268,7 +278,7 @@ class Niri:
             raise RuntimeError("keyboard-layouts returned an unexpected JSON value")
         return data
 
-    def window_by_id(self, window_id: Any) -> dict[str, Any] | None:
+    def window_by_id(self, window_id: Any) -> Window | None:
         data = self.json("msg", "--json", "windows")
         if not isinstance(data, list):
             return None
@@ -277,13 +287,10 @@ class Niri:
                 return window
         return None
 
-    def focused_window(self) -> dict[str, Any] | None:
+    def focused_window(self) -> Window | None:
         result = self.run("msg", "--json", "focused-window")
         if result.returncode != 0:
-            LOG.debug(
-                "focused-window failed: %s",
-                result.stderr.strip() or result.stdout.strip() or "unknown error",
-            )
+            LOG.debug("focused-window failed: %s", _error_text(result))
             return None
         output = result.stdout.strip()
         if not output or output == "null":
@@ -298,11 +305,9 @@ class Niri:
     def switch_layout(self, index: int) -> None:
         result = self.run("msg", "action", "switch-layout", str(index))
         if result.returncode != 0:
-            message = result.stderr.strip() or result.stdout.strip() or "unknown error"
-            raise RuntimeError(f"switch-layout {index}: {message}")
+            raise RuntimeError(f"switch-layout {index}: {_error_text(result)}")
 
     def event_stream(self) -> subprocess.Popen[str]:
-        # stderr is inherited so niri's connection errors reach the journal.
         return subprocess.Popen(
             [NIRI, "msg", "--json", "event-stream"],
             stdout=subprocess.PIPE,
@@ -340,10 +345,7 @@ def stop_process(process: subprocess.Popen[str] | None) -> None:
             pass
 
 
-def resolve_layout(value: str | int, layouts: dict[str, Any]) -> int | None:
-    names = layouts.get("names")
-    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
-        return None
+def resolve_layout(value: LayoutValue, names: list[str]) -> int | None:
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -357,65 +359,146 @@ def resolve_layout(value: str | int, layouts: dict[str, Any]) -> int | None:
         if name == wanted:
             return index
 
-    casefolded = wanted.casefold()
-    exact = [index for index, name in enumerate(names) if name.casefold() == casefolded]
+    folded = wanted.casefold()
+    exact = [index for index, name in enumerate(names) if name.casefold() == folded]
     if len(exact) == 1:
         return exact[0]
 
     prefix = [
-        index
-        for index, name in enumerate(names)
-        if name.casefold().startswith(casefolded)
+        index for index, name in enumerate(names) if name.casefold().startswith(folded)
     ]
-    if len(prefix) == 1:
-        return prefix[0]
-
-    return None
+    return prefix[0] if len(prefix) == 1 else None
 
 
-def apply_for_window(niri: Niri, config: Config, window: dict[str, Any] | None) -> None:
+def switch_to_layout(niri: Niri, value: LayoutValue) -> LayoutResult:
+    layouts = niri.layouts()
+    names = layouts.get("names")
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        names = []
+
+    index = resolve_layout(value, names)
+    if index is None:
+        return LayoutResult(names, None)
+
+    previous_index = layouts.get("current_idx")
+    changed = previous_index != index
+    if changed:
+        niri.switch_layout(index)
+
+    if isinstance(previous_index, int) and 0 <= previous_index < len(names):
+        previous: LayoutValue | None = names[previous_index]
+    else:
+        previous = previous_index
+    return LayoutResult(names, index, previous, changed)
+
+
+def window_info(window: Window | None) -> tuple[str, str] | None:
     if not window:
+        return None
+    app_id = window.get("app_id")
+    title = window.get("title")
+    return (
+        app_id if isinstance(app_id, str) else "",
+        " ".join(title.split()) if isinstance(title, str) else "",
+    )
+
+
+def apply_for_window(niri: Niri, config: Config, window: Window | None) -> None:
+    info = window_info(window)
+    if info is None:
         return
 
-    app_id = window.get("app_id")
-    if not isinstance(app_id, str):
-        app_id = ""
-    title = window.get("title")
-    if not isinstance(title, str):
-        title = ""
-    title = " ".join(title.split())
+    app_id, title = info
     value = config.target_for(app_id, title)
     if value is None:
         return
 
-    layouts = niri.layouts()
-    index = resolve_layout(value, layouts)
-    if index is None:
+    result = switch_to_layout(niri, value)
+    if result.index is None:
         LOG.warning(
             "layout %r configured for %r is not in %r",
             value,
             app_id or "?",
-            layouts.get("names") or [],
+            result.names,
         )
         return
 
-    current = layouts.get("current_idx")
-    if current == index:
-        return
+    if result.changed:
+        LOG.info(
+            "focus %s (%s): %s -> %s",
+            app_id or "?",
+            title[:60] or "no title",
+            result.previous,
+            result.names[result.index],
+        )
 
-    niri.switch_layout(index)
-    names = layouts.get("names") or []
-    if isinstance(current, int) and 0 <= current < len(names):
-        current_name = names[current]
-    else:
-        current_name = current
-    LOG.info(
-        "focus %s (%s): %s -> %s",
-        app_id or "?",
-        title[:60] or "no title",
-        current_name,
-        names[index],
-    )
+
+class FocusSession:
+    def __init__(self, niri: Niri, watcher: ConfigWatcher) -> None:
+        self.niri = niri
+        self.watcher = watcher
+        self.known_windows: set[Any] = set()
+
+    def handle(self, event: Any) -> None:
+        if not isinstance(event, dict):
+            return
+        if "WindowsChanged" in event:
+            self._load_windows(event["WindowsChanged"])
+        elif "WindowClosed" in event:
+            self._forget_window(event["WindowClosed"])
+        elif "WindowOpenedOrChanged" in event:
+            self._opened(event["WindowOpenedOrChanged"])
+        elif "WindowFocusChanged" in event:
+            self._focused(event["WindowFocusChanged"])
+
+    def _apply(self, window: Window) -> None:
+        config = self.watcher.reload()
+        apply_for_window(self.niri, config, window)
+
+    def _load_windows(self, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        windows = payload.get("windows")
+        if isinstance(windows, list):
+            self.known_windows = {
+                item.get("id")
+                for item in windows
+                if isinstance(item, dict) and item.get("id") is not None
+            }
+
+    def _forget_window(self, payload: Any) -> None:
+        if isinstance(payload, dict):
+            window_id = payload.get("id")
+        elif isinstance(payload, int):
+            window_id = payload
+        else:
+            return
+        if window_id is not None:
+            self.known_windows.discard(window_id)
+
+    def _opened(self, payload: Any) -> None:
+        if not isinstance(payload, dict):
+            return
+        window = payload.get("window")
+        if not isinstance(window, dict):
+            return
+        window_id = window.get("id")
+        if window_id is None:
+            return
+
+        is_new = window_id not in self.known_windows
+        self.known_windows.add(window_id)
+        # niri may not send WindowFocusChanged for a newly opened window.
+        if is_new and window.get("is_focused") is True:
+            self._apply(window)
+
+    def _focused(self, payload: Any) -> None:
+        if not isinstance(payload, dict) or payload.get("id") is None:
+            return
+        window = self.niri.window_by_id(payload.get("id"))
+        if window is None or window.get("is_focused") is False:
+            return
+        self._apply(window)
 
 
 USAGE = (
@@ -424,27 +507,23 @@ USAGE = (
 )
 
 
-def parse_layout_arg(value: str) -> str | int:
+def parse_layout_arg(value: str) -> LayoutValue:
     try:
-        index = int(value)
+        return int(value)
     except ValueError:
         return value
-    return index if index >= 0 else value
 
 
-def set_layout_once(value: str | int) -> int:
+def set_layout_once(value: LayoutValue) -> int:
     try:
-        niri = Niri()
-        layouts = niri.layouts()
-        index = resolve_layout(value, layouts)
-        if index is None:
-            LOG.error("layout %r is not in %r", value, layouts.get("names") or [])
-            return 1
-        niri.switch_layout(index)
-        return 0
+        result = switch_to_layout(Niri(), value)
     except Exception as exc:
         LOG.error("%s", exc)
         return 1
+    if result.index is None:
+        LOG.error("layout %r is not in %r", value, result.names)
+        return 1
+    return 0
 
 
 def run_daemon() -> int:
@@ -471,7 +550,7 @@ def run_daemon() -> int:
             if stream.stdout is None:
                 raise RuntimeError("niri event stream has no stdout")
 
-            known_windows: set[Any] = set()
+            session = FocusSession(niri, watcher)
 
             for line in stream.stdout:
                 line = line.strip()
@@ -487,61 +566,7 @@ def run_daemon() -> int:
                 except json.JSONDecodeError:
                     LOG.warning("ignoring malformed event: %s", line[:200])
                     continue
-
-                snapshot = event.get("WindowsChanged")
-                if isinstance(snapshot, dict):
-                    windows = snapshot.get("windows")
-                    if isinstance(windows, list):
-                        known_windows = {
-                            item.get("id")
-                            for item in windows
-                            if isinstance(item, dict) and item.get("id") is not None
-                        }
-                    continue
-
-                closed = event.get("WindowClosed")
-                if isinstance(closed, dict):
-                    if closed.get("id") is not None:
-                        known_windows.discard(closed.get("id"))
-                    continue
-                if isinstance(closed, int):
-                    known_windows.discard(closed)
-                    continue
-
-                opened = event.get("WindowOpenedOrChanged")
-                if isinstance(opened, dict):
-                    window = opened.get("window")
-                    if not isinstance(window, dict):
-                        continue
-                    window_id = window.get("id")
-                    if window_id is None:
-                        continue
-                    is_new = window_id not in known_windows
-                    known_windows.add(window_id)
-                    # New windows open focused but niri does not always emit
-                    # WindowFocusChanged for them; title changes are not new.
-                    if is_new and window.get("is_focused") is True:
-                        config = watcher.reload()
-                        apply_for_window(niri, config, window)
-                    continue
-
-                focus = event.get("WindowFocusChanged")
-                if not isinstance(focus, dict):
-                    continue
-                if focus.get("id") is None:
-                    # Layer-shell surfaces (launcher, lock screen) are not windows.
-                    continue
-
-                config = watcher.reload()
-                # Use the event's id instead of focused-window: right after a
-                # new window is mapped, focused-window can still be stale.
-                window = niri.window_by_id(focus.get("id"))
-                if window is None:
-                    LOG.debug("window %s from focus event not found", focus.get("id"))
-                    continue
-                if window.get("is_focused") is False:
-                    continue
-                apply_for_window(niri, config, window)
+                session.handle(event)
 
             returncode = stream.poll()
             if returncode not in (None, 0):
